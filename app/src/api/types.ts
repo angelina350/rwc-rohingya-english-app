@@ -7,10 +7,13 @@ export interface Category {
   description: string;
 }
 
+export type WordEntryType = 'word' | 'phrase';
+
 export interface Word {
   id: string;
   categoryId: string;
   english: string;
+  entryType?: WordEntryType;
   /** Rohingyalish (Latin) spelling. null = no translation yet; never fabricate. */
   rohingyalish: string | null;
   /** Native-script text (Hanifi Rohingya) when available. */

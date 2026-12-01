@@ -244,3 +244,5 @@ export const api = {
     return pool.find((x) => !(x.id in db.wordScores)) ?? null;
   },
 };
+
+export { learnApi } from './backendClient';

@@ -1,14 +1,55 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import { useEffect, useState } from 'react';
-import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  FlatList,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { api } from '@/api/client';
-import type { Category, Word } from '@/api/types';
+import { learnApi } from '@/api/client';
+import { greetingWords } from '@/api/greetingsWords';
+import type { Category, Word, WordEntryType } from '@/api/types';
 import { categoryIcon } from '@/components/categoryIcon';
 import { GradientScreen } from '@/components/GradientScreen';
+import { Segmented } from '@/components/Segmented';
 import { Sheet } from '@/components/Sheet';
+import { usePlayAudio } from '@/hooks/usePlayAudio';
 import { colors, fonts, radius, shadow, spacing, TAB_BAR_SPACE } from '@/theme';
+
+const ENTRY_TYPE_OPTIONS = [
+  { value: 'phrase', label: 'Phrases' },
+  { value: 'word', label: 'Words' },
+] as const satisfies readonly { value: WordEntryType; label: string }[];
+
+const GREETING_AUDIO_BASE_URL =
+  'https://raw.githubusercontent.com/alex9r/rwc-rohingya-english-app/598a2275bb0828f2b02e3cbb8bbe200e1d02d8bb/data/audio';
+
+function getGreetingAudioUrl(id: string): string | null {
+  const match = /(?:^|:)(greeting_\d{3})$/.exec(id);
+  if (!match) return null;
+  const greetingId = match[1];
+  const number = Number(greetingId.slice(-3));
+  if (number < 1 || number > 40) return null;
+  return `${GREETING_AUDIO_BASE_URL}/${greetingId}_en_tts_placeholder.mp3`;
+}
+
+function mergeGreetingWords(apiWords: Word[]): Word[] {
+  const greetingIdsFromApi = new Set(
+    apiWords
+      .map((word) => /(?:^|:)(greeting_\d{3})$/.exec(word.id)?.[1])
+      .filter((id): id is string => id !== undefined),
+  );
+  const missingGreetingWords = greetingWords
+    .filter((word) => !greetingIdsFromApi.has(word.id))
+    .map((word) => ({ ...word, categoryId: 'daily_life', entryType: 'word' as const }));
+
+  return [...apiWords, ...missingGreetingWords];
+}
 
 function QuestionPicture({ word }: { word: Word }) {
   const [imageFailed, setImageFailed] = useState(false);
@@ -39,28 +80,76 @@ export default function LearnScreen() {
   const insets = useSafeAreaInsets();
   const [categories, setCategories] = useState<Category[]>([]);
   const [words, setWords] = useState<Word[]>([]);
+  const [entryType, setEntryType] = useState<WordEntryType>('phrase');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [questionIndex, setQuestionIndex] = useState(0);
   const [selectedWordId, setSelectedWordId] = useState<string | null>(null);
   const [completed, setCompleted] = useState(false);
-  const [loadError, setLoadError] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const playAudio = usePlayAudio();
 
   useEffect(() => {
-    Promise.all([api.getCategories(), api.getWords()])
+    let active = true;
+    Promise.all([learnApi.getCategories(), learnApi.getWords()])
       .then(([loadedCategories, loadedWords]) => {
-        setCategories(loadedCategories);
-        setWords(loadedWords);
+        if (active) {
+          setCategories(loadedCategories);
+          setWords(mergeGreetingWords(loadedWords));
+        }
       })
-      .catch(() => setLoadError(true));
-  }, []);
+      .catch((error: unknown) => {
+        if (active) {
+          setLoadError(
+            error instanceof Error
+              ? error.message
+              : 'An unexpected error occurred while loading learning activities.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
 
+    return () => {
+      active = false;
+    };
+  }, [loadAttempt]);
+
+  const retryLoading = () => {
+    setLoading(true);
+    setLoadError(null);
+    setLoadAttempt((attempt) => attempt + 1);
+  };
+
+  const changeEntryType = (type: WordEntryType) => {
+    setEntryType(type);
+    setSelectedCategoryId(null);
+    setQuestionIndex(0);
+    setSelectedWordId(null);
+    setCompleted(false);
+  };
+
+  const selectAnswer = (selectedWord: Word) => {
+    setSelectedWordId(selectedWord.id);
+    if (!question) return;
+    playAudio({
+      url: question.audioUrl ?? (entryType === 'word' ? getGreetingAudioUrl(question.id) : null),
+      fallbackText: question.english,
+    });
+  };
+
+  const entryNoun = entryType === 'phrase' ? 'phrase' : 'word';
+  const entryNounPlural = `${entryNoun}s`;
+  const entries = words.filter((word) => word.entryType === entryType);
   const activeCategory = categories.find((category) => category.id === selectedCategoryId) ?? null;
-  const categoryWords = words.filter((word) => word.categoryId === selectedCategoryId);
+  const categoryWords = entries.filter((word) => word.categoryId === selectedCategoryId);
   const question = categoryWords[questionIndex] ?? null;
-  const otherWords = question ? words.filter((word) => word.id !== question.id) : [];
+  const otherWords = question ? entries.filter((word) => word.id !== question.id) : [];
   const distractors = question
     ? Array.from(
-        { length: 3 },
+        { length: Math.min(3, otherWords.length) },
         (_, index) => otherWords[(questionIndex * 3 + index) % otherWords.length],
       )
     : [];
@@ -69,9 +158,6 @@ export default function LearnScreen() {
         .slice(questionIndex % 4)
         .concat([...distractors, question].slice(0, questionIndex % 4))
     : [];
-  const withWords = categories.filter((category) =>
-    words.some((word) => word.categoryId === category.id),
-  );
   const isAnswered = selectedWordId !== null;
 
   const startCategory = (categoryId: string) => {
@@ -125,16 +211,29 @@ export default function LearnScreen() {
             ? completed
               ? 'You finished this category.'
               : `Question ${questionIndex + 1} of ${categoryWords.length}`
-            : 'Choose a category to practice words.'}
+            : `Choose a category to practice ${entryNounPlural}.`}
         </Text>
+        {!activeCategory ? (
+          <Segmented options={ENTRY_TYPE_OPTIONS} value={entryType} onChange={changeEntryType} />
+        ) : null}
       </View>
 
       <Sheet>
-        {loadError ? (
+        {loading ? (
           <View style={styles.messageWrap}>
-            <Text style={styles.empty}>
-              We couldn’t load the learning activities. Please try again.
-            </Text>
+            <ActivityIndicator size="large" color={colors.primary} />
+            <Text style={styles.empty}>Loading learning activities…</Text>
+          </View>
+        ) : loadError ? (
+          <View style={styles.messageWrap}>
+            <Text style={styles.empty}>We couldn’t load the learning activities. {loadError}</Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={retryLoading}
+              style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.primaryButtonText}>Try again</Text>
+            </Pressable>
           </View>
         ) : activeCategory ? (
           completed ? (
@@ -145,7 +244,7 @@ export default function LearnScreen() {
               <Text style={styles.completionTitle}>Great work!</Text>
               <Text style={styles.completionText}>
                 You practiced all {categoryWords.length}{' '}
-                {categoryWords.length === 1 ? 'word' : 'words'} in {activeCategory.name}.
+                {categoryWords.length === 1 ? entryNoun : entryNounPlural} in {activeCategory.name}.
               </Text>
               <Pressable
                 accessibilityRole="button"
@@ -175,7 +274,7 @@ export default function LearnScreen() {
                 {question.rohingya ?? question.rohingyalish ?? 'Rohingya translation pending'}
               </Text>
 
-              <Text style={styles.prompt}>Choose the matching word</Text>
+              <Text style={styles.prompt}>Choose the matching {entryType}</Text>
               <Text
                 accessibilityLabel={
                   question.verification === 'verified'
@@ -204,7 +303,7 @@ export default function LearnScreen() {
                       accessibilityLabel={`Option ${index + 1}: ${choice.english}`}
                       accessibilityState={{ disabled: isAnswered, selected: isSelected }}
                       disabled={isAnswered}
-                      onPress={() => setSelectedWordId(choice.id)}
+                      onPress={() => selectAnswer(choice)}
                       style={({ pressed }) => [
                         styles.option,
                         showCorrect && styles.correctOption,
@@ -243,12 +342,14 @@ export default function LearnScreen() {
             </ScrollView>
           ) : (
             <View style={styles.messageWrap}>
-              <Text style={styles.empty}>No words are available in this category yet.</Text>
+              <Text style={styles.empty}>
+                No {entryNounPlural} are available in this category yet.
+              </Text>
             </View>
           )
         ) : (
           <FlatList
-            data={withWords}
+            data={categories}
             numColumns={2}
             keyExtractor={(category) => category.id}
             contentContainerStyle={[
@@ -258,16 +359,16 @@ export default function LearnScreen() {
             ListEmptyComponent={
               <Text style={styles.empty}>
                 {categories.length
-                  ? 'No learning categories are available yet.'
-                  : 'Loading categories…'}
+                  ? `No ${entryNounPlural} are available in these categories yet.`
+                  : 'No learning categories are available yet.'}
               </Text>
             }
             renderItem={({ item }) => {
-              const total = words.filter((word) => word.categoryId === item.id).length;
+              const total = entries.filter((word) => word.categoryId === item.id).length;
               return (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`${item.name}, ${total} words`}
+                  accessibilityLabel={`${item.name}, ${total} ${total === 1 ? entryNoun : entryNounPlural}`}
                   onPress={() => startCategory(item.id)}
                   style={({ pressed }) => [styles.card, pressed && styles.pressed]}
                 >
@@ -276,7 +377,7 @@ export default function LearnScreen() {
                   </View>
                   <Text style={styles.categoryName}>{item.name}</Text>
                   <Text style={styles.categoryMeta}>
-                    {total} {total === 1 ? 'word' : 'words'}
+                    {total} {total === 1 ? entryNoun : entryNounPlural}
                   </Text>
                 </Pressable>
               );
@@ -445,6 +546,12 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 24,
   },
-  messageWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl },
+  messageWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.md,
+    padding: spacing.xl,
+  },
   empty: { color: colors.textMuted, fontSize: fonts.size.md, textAlign: 'center' },
 });
